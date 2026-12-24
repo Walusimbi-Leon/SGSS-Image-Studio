@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/English-Hub1/SGSS-Image-Studio/releases">Download APK</a> •
+  <a href="https://github.com/Walusimbi-Leon/SGSS-Image-Studio/releases">Download APK</a> •
   <a href="https://donate-to-sgss.pages.dev/">Donate to SGSS</a> •
   <a href="https://discord.gg/sRdgEJmDwp">Join Discord</a> •
   <a href="LICENSE">Apache-2.0 License</a>
@@ -23,7 +23,7 @@
 
 # 📲 Download
 
-Download the latest signed Android `.apk` from the [GitHub Releases](https://github.com/English-Hub1/SGSS-Image-Studio/releases) page.
+Download the latest signed Android `.apk` from the [GitHub Releases](https://github.com/Walusimbi-Leon/SGSS-Image-Studio/releases) page.
 
 - **Package Name (`applicationId`)**: `org.sgss.imagestudio`
 - **Minimum Android Version**: Android 7.0 (API 24)
