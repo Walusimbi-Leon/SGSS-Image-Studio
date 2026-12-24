@@ -1,0 +1,497 @@
+/*
+ * ImageToolbox is an image editor for android
+ * Copyright (c) 2026 T8RIN (Malik Mukhametzyanov)
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ *
+ * You should have received a copy of the Apache License
+ * along with this program.  If not, see <http://www.apache.org/licenses/LICENSE-2.0>.
+ */
+
+package com.t8rin.imagetoolbox.core.data.image
+
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.Rect
+import android.os.Build
+import android.os.Build.VERSION.SDK_INT
+import androidx.core.graphics.BitmapCompat
+import androidx.core.graphics.applyCanvas
+import androidx.core.graphics.scale
+import com.awxkee.aire.Aire
+import com.awxkee.aire.ResizeFunction
+import com.t8rin.imagetoolbox.core.data.image.utils.drawBitmap
+import com.t8rin.imagetoolbox.core.data.utils.aspectRatio
+import com.t8rin.imagetoolbox.core.data.utils.createCompatibleBitmap
+import com.t8rin.imagetoolbox.core.data.utils.isHardware
+import com.t8rin.imagetoolbox.core.data.utils.toSoftware
+import com.t8rin.imagetoolbox.core.data.utils.withScaledGainmapFrom
+import com.t8rin.imagetoolbox.core.domain.coroutines.DispatchersHolder
+import com.t8rin.imagetoolbox.core.domain.image.ImageScaler
+import com.t8rin.imagetoolbox.core.domain.image.ImageTransformer
+import com.t8rin.imagetoolbox.core.domain.image.model.ImageScaleMode
+import com.t8rin.imagetoolbox.core.domain.image.model.ResizeAnchor
+import com.t8rin.imagetoolbox.core.domain.image.model.ResizeType
+import com.t8rin.imagetoolbox.core.domain.image.model.ScaleColorSpace
+import com.t8rin.imagetoolbox.core.domain.model.IntegerSize
+import com.t8rin.imagetoolbox.core.domain.model.Position
+import com.t8rin.imagetoolbox.core.domain.utils.runSuspendCatching
+import com.t8rin.imagetoolbox.core.filters.domain.FilterProvider
+import com.t8rin.imagetoolbox.core.filters.domain.model.Filter
+import com.t8rin.imagetoolbox.core.filters.domain.model.FilterValues
+import com.t8rin.imagetoolbox.core.filters.domain.model.createFilter
+import com.t8rin.imagetoolbox.core.settings.domain.SettingsProvider
+import com.t8rin.logger.makeLog
+import com.t8rin.trickle.MagicResizeType
+import com.t8rin.trickle.Trickle
+import com.t8rin.trickle.TrickleUtils.checkHasAlpha
+import kotlinx.coroutines.withContext
+import javax.inject.Inject
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.roundToInt
+import com.awxkee.aire.ScaleColorSpace as AireScaleColorSpace
+
+internal class AndroidImageScaler @Inject constructor(
+    settingsProvider: SettingsProvider,
+    private val imageTransformer: ImageTransformer<Bitmap>,
+    private val filterProvider: FilterProvider<Bitmap>,
+    dispatchersHolder: DispatchersHolder
+) : DispatchersHolder by dispatchersHolder, ImageScaler<Bitmap> {
+
+    private val _settingsState = settingsProvider.settingsState
+    private val settingsState get() = _settingsState.value
+
+    override suspend fun scaleImage(
+        image: Bitmap,
+        width: Int,
+        height: Int,
+        resizeType: ResizeType,
+        imageScaleMode: ImageScaleMode
+    ): Bitmap = withContext(defaultDispatcher) {
+
+        val widthInternal = width.takeIf { it > 0 } ?: image.width
+        val heightInternal = height.takeIf { it > 0 } ?: image.height
+
+        runSuspendCatching {
+            when (resizeType) {
+                ResizeType.Explicit -> {
+                    createScaledBitmap(
+                        image = image,
+                        width = widthInternal,
+                        height = heightInternal,
+                        imageScaleMode = imageScaleMode
+                    )
+                }
+
+                is ResizeType.Flexible -> {
+                    flexibleResize(
+                        image = image,
+                        width = widthInternal,
+                        height = heightInternal,
+                        resizeAnchor = resizeType.resizeAnchor,
+                        imageScaleMode = imageScaleMode
+                    )
+                }
+
+                is ResizeType.CenterCrop -> {
+                    resizeType.performCenterCrop(
+                        image = image,
+                        targetWidth = widthInternal,
+                        targetHeight = heightInternal,
+                        imageScaleMode = imageScaleMode
+                    )
+                }
+
+                is ResizeType.Fit -> {
+                    resizeType.performFitResize(
+                        image = image,
+                        targetWidth = widthInternal,
+                        targetHeight = heightInternal,
+                        imageScaleMode = imageScaleMode
+                    )
+                }
+            }
+        }.onFailure {
+            it.makeLog("AndroidImageScaler")
+        }.getOrNull() ?: image
+    }
+
+    override suspend fun scaleUntilCanShow(
+        image: Bitmap?
+    ): Bitmap? = withContext(defaultDispatcher) {
+        if (image == null) return@withContext null
+        var width = image.width
+        var height = image.height
+        val bytesPerPixel = if (SDK_INT >= Build.VERSION_CODES.O &&
+            image.config == Bitmap.Config.RGBA_F16
+        ) 8 else 4
+        val byteLimit = 3096L * 3096 * 3
+        if (width.toLong() * height * bytesPerPixel < byteLimit) return@withContext image
+
+        do {
+            height = (height * 0.85f).roundToInt().coerceAtLeast(1)
+            width = (width * 0.85f).roundToInt().coerceAtLeast(1)
+        } while (width.toLong() * height * bytesPerPixel >= byteLimit)
+
+        scaleImage(
+            image = image,
+            height = height,
+            width = width,
+            imageScaleMode = ImageScaleMode.Bicubic()
+        )
+    }
+
+    private suspend fun Bitmap.fitResize(
+        targetWidth: Int,
+        targetHeight: Int,
+        imageScaleMode: ImageScaleMode
+    ): Bitmap {
+        val fitWidth = width.toLong() * targetHeight >= height.toLong() * targetWidth
+        val finalWidth =
+            if (fitWidth) targetWidth else (targetHeight.toLong() * width / height).toInt()
+        val finalHeight =
+            if (fitWidth) (targetWidth.toLong() * height / width).toInt() else targetHeight
+
+        return createScaledBitmap(
+            image = this,
+            width = finalWidth.coerceAtLeast(1),
+            height = finalHeight.coerceAtLeast(1),
+            imageScaleMode = imageScaleMode
+        )
+    }
+
+    private suspend fun ResizeType.Fit.performFitResize(
+        image: Bitmap,
+        targetWidth: Int,
+        targetHeight: Int,
+        imageScaleMode: ImageScaleMode
+    ): Bitmap = withContext(defaultDispatcher) {
+        val fitted = image.fitResize(targetWidth, targetHeight, imageScaleMode)
+        fitted.drawOnBackground(
+            targetWidth, targetHeight, position, canvasColor, blurRadius, imageScaleMode,
+            image.width, image.height
+        )
+    }
+
+    private suspend fun ResizeType.CenterCrop.performCenterCrop(
+        image: Bitmap,
+        targetWidth: Int,
+        targetHeight: Int,
+        imageScaleMode: ImageScaleMode
+    ): Bitmap = withContext(defaultDispatcher) {
+        val source =
+            if (originalSize.isDefined()) originalSize else IntegerSize(image.width, image.height)
+        val rotated = abs(image.aspectRatio - source.aspectRatio) > 0.001f
+        val scaled = source * scaleFactor
+        val unscaledWidth = (if (rotated) scaled.height else scaled.width).coerceAtLeast(1)
+        val unscaledHeight = (if (rotated) scaled.width else scaled.height).coerceAtLeast(1)
+
+        val upscaleFactor = if (upscaleToFitCanvas) {
+            max(
+                targetWidth.toFloat() / unscaledWidth,
+                targetHeight.toFloat() / unscaledHeight
+            ).coerceAtLeast(1f)
+        } else 1f
+        val originalWidth = (unscaledWidth * upscaleFactor).toInt()
+        val originalHeight = (unscaledHeight * upscaleFactor).toInt()
+
+        val drawImage = createScaledBitmap(
+            image = image,
+            width = originalWidth,
+            height = originalHeight,
+            imageScaleMode = imageScaleMode
+        )
+
+        drawImage.drawOnBackground(
+            targetWidth, targetHeight, position, canvasColor, blurRadius, imageScaleMode
+        )
+    }
+
+    private suspend fun Bitmap.drawOnBackground(
+        targetWidth: Int,
+        targetHeight: Int,
+        position: Position,
+        canvasColor: Int?,
+        blurRadius: Int,
+        imageScaleMode: ImageScaleMode,
+        sourceWidth: Int = width,
+        sourceHeight: Int = height
+    ): Bitmap {
+        if (width == targetWidth && height == targetHeight && canvasColor == Color.TRANSPARENT) {
+            return this
+        }
+        cropOpaqueTo(targetWidth, targetHeight, position)?.let { return it }
+
+        val background = if (canvasColor == null) {
+            val scale =
+                max(targetWidth.toFloat() / sourceWidth, targetHeight.toFloat() / sourceHeight)
+            val scaled = createScaledBitmap(
+                image = this,
+                width = (scale * sourceWidth).toInt().coerceAtLeast(targetWidth),
+                height = (scale * sourceHeight).toInt().coerceAtLeast(targetHeight),
+                imageScaleMode = imageScaleMode
+            )
+            val blur = createFilter<Filter.NativeStackBlur.Value, Filter.NativeStackBlur>(
+                FilterValues.nativeStackBlur(blurRadius / 1000f * max(targetWidth, targetHeight))
+            )
+            imageTransformer.transform(
+                image = scaled,
+                transformations = listOf(filterProvider.filterToTransformation(blur))
+            )
+        } else null
+
+        return createCompatibleBitmap(targetWidth, targetHeight).applyCanvas {
+            drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+            if (canvasColor != null) drawColor(canvasColor)
+            else if (background != null) drawBitmap(bitmap = background, position = Position.Center)
+            drawBitmap(bitmap = this@drawOnBackground, position = position)
+        }
+    }
+
+    private fun Bitmap.cropOpaqueTo(width: Int, height: Int, position: Position): Bitmap? {
+        if (width > this.width || height > this.height || checkHasAlpha()) return null
+
+        val dx = this.width - width
+        val dy = this.height - height
+        val left = when (position) {
+            Position.TopLeft, Position.CenterLeft, Position.BottomLeft -> 0
+            Position.TopCenter, Position.Center, Position.BottomCenter -> (dx / 2f).roundToInt()
+            Position.TopRight, Position.CenterRight, Position.BottomRight -> dx
+        }
+        val top = when (position) {
+            Position.TopLeft, Position.TopCenter, Position.TopRight -> 0
+            Position.CenterLeft, Position.Center, Position.CenterRight -> (dy / 2f).roundToInt()
+            Position.BottomLeft, Position.BottomCenter, Position.BottomRight -> dy
+        }
+        if (dx == 0 && dy == 0) return this
+        return Bitmap.createBitmap(this, left, top, width, height)
+    }
+
+    private suspend fun createScaledBitmap(
+        image: Bitmap,
+        width: Int,
+        height: Int,
+        imageScaleMode: ImageScaleMode
+    ): Bitmap = withContext(defaultDispatcher) {
+        if (width == image.width && height == image.height) return@withContext image
+
+        val softwareImage = if (image.config?.isHardware == true) image.toSoftware() else image
+        val mode = imageScaleMode.takeIf {
+            it != ImageScaleMode.NotPresent && it.value >= 0
+        } ?: settingsState.defaultImageScaleMode
+
+        val config = softwareImage.config
+        if (SDK_INT >= Build.VERSION_CODES.TIRAMISU && config == Bitmap.Config.RGBA_1010102) {
+            // Bitmap.createScaledBitmap uses ARGB_8888 for RGBA_1010102 inputs.
+            val scaled = softwareImage.createCompatibleBitmap(width, height)
+            scaled.density = softwareImage.density
+            scaled.setHasAlpha(softwareImage.hasAlpha())
+            scaled.applyCanvas {
+                val paint = Paint().apply {
+                    isFilterBitmap =
+                        imageScaleMode is ImageScaleMode.Base || mode !is ImageScaleMode.Nearest
+                }
+                drawBitmap(softwareImage, null, Rect(0, 0, width, height), paint)
+            }
+            return@withContext scaled.withScaledGainmapFrom(image)
+        }
+
+        if (imageScaleMode is ImageScaleMode.Base) {
+            val scaled = if (width < softwareImage.width && height < softwareImage.height) {
+                BitmapCompat.createScaledBitmap(softwareImage, width, height, null, true)
+            } else {
+                softwareImage.scale(width, height)
+            }
+            return@withContext scaled.withScaledGainmapFrom(image)
+        }
+
+        // The native resizers work on 8-bit channels.
+        val hasHighBitDepth = SDK_INT >= Build.VERSION_CODES.O && config == Bitmap.Config.RGBA_F16
+        val needsColorSpaceFallback =
+            SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.Q &&
+                    softwareImage.colorSpace?.isSrgb == false
+        if (hasHighBitDepth || needsColorSpaceFallback) {
+            return@withContext softwareImage.scale(
+                width,
+                height,
+                filter = mode !is ImageScaleMode.Nearest
+            ).withScaledGainmapFrom(image)
+        }
+
+        val scaled = when (mode) {
+            is ImageScaleMode.Nearest -> softwareImage.scale(
+                width = width,
+                height = height,
+                filter = false
+            )
+
+            ImageScaleMode.MagicKernel -> Trickle.magicResize(
+                input = softwareImage,
+                width = width,
+                height = height,
+                type = MagicResizeType.MagicKernel
+            )
+
+            ImageScaleMode.MagicKernelSharp2013 -> Trickle.magicResize(
+                input = softwareImage,
+                width = width,
+                height = height,
+                type = MagicResizeType.MagicKernelSharp2013
+            )
+
+            ImageScaleMode.MagicKernelSharp2021 -> Trickle.magicResize(
+                input = softwareImage,
+                width = width,
+                height = height,
+                type = MagicResizeType.MagicKernelSharp2021
+            )
+
+            else -> Aire.scale(
+                bitmap = softwareImage,
+                dstWidth = width,
+                dstHeight = height,
+                scaleMode = mode.toResizeFunction(),
+                colorSpace = mode.scaleColorSpace.toColorSpace()
+            )
+        }
+        if (SDK_INT >= Build.VERSION_CODES.Q) {
+            softwareImage.colorSpace?.takeIf { it != scaled.colorSpace }?.let { colorSpace ->
+                // Native resizers return the samples in the input color space.
+                if (scaled.config != softwareImage.config && !colorSpace.isSrgb) {
+                    if (scaled !== softwareImage) scaled.recycle()
+                    return@withContext softwareImage.scale(width, height)
+                        .withScaledGainmapFrom(image)
+                }
+                @Suppress("UsePropertyAccessSyntax")
+                scaled.setColorSpace(colorSpace)
+            }
+        }
+        scaled.withScaledGainmapFrom(image)
+    }
+
+    private fun ImageScaleMode.toResizeFunction(): ResizeFunction = when (this) {
+        ImageScaleMode.NotPresent,
+        ImageScaleMode.Base -> ResizeFunction.Bilinear
+
+        is ImageScaleMode.Bilinear -> ResizeFunction.Bilinear
+        is ImageScaleMode.Nearest -> ResizeFunction.Nearest
+        is ImageScaleMode.Cubic -> ResizeFunction.Cubic
+        is ImageScaleMode.Mitchell -> ResizeFunction.MitchellNetravalli
+        is ImageScaleMode.Catmull -> ResizeFunction.CatmullRom
+        is ImageScaleMode.Hermite -> ResizeFunction.Hermite
+        is ImageScaleMode.BSpline -> ResizeFunction.BSpline
+        is ImageScaleMode.Hann -> ResizeFunction.Hann
+        is ImageScaleMode.Bicubic -> ResizeFunction.Bicubic
+        is ImageScaleMode.Hamming -> ResizeFunction.Hamming
+        is ImageScaleMode.Hanning -> ResizeFunction.Hanning
+        is ImageScaleMode.Blackman -> ResizeFunction.Blackman
+        is ImageScaleMode.Welch -> ResizeFunction.Welch
+        is ImageScaleMode.Quadric -> ResizeFunction.Quadric
+        is ImageScaleMode.Gaussian -> ResizeFunction.Gaussian
+        is ImageScaleMode.Sphinx -> ResizeFunction.Sphinx
+        is ImageScaleMode.Bartlett -> ResizeFunction.Bartlett
+        is ImageScaleMode.Robidoux -> ResizeFunction.Robidoux
+        is ImageScaleMode.RobidouxSharp -> ResizeFunction.RobidouxSharp
+        is ImageScaleMode.Spline16 -> ResizeFunction.Spline16
+        is ImageScaleMode.Spline36 -> ResizeFunction.Spline36
+        is ImageScaleMode.Spline64 -> ResizeFunction.Spline64
+        is ImageScaleMode.Kaiser -> ResizeFunction.Kaiser
+        is ImageScaleMode.BartlettHann -> ResizeFunction.BartlettHann
+        is ImageScaleMode.Box -> ResizeFunction.Box
+        is ImageScaleMode.Bohman -> ResizeFunction.Bohman
+        is ImageScaleMode.Lanczos2 -> ResizeFunction.Lanczos2
+        is ImageScaleMode.Lanczos3 -> ResizeFunction.Lanczos3
+        is ImageScaleMode.Lanczos4 -> ResizeFunction.Lanczos4
+        is ImageScaleMode.Lanczos2Jinc -> ResizeFunction.Lanczos2Jinc
+        is ImageScaleMode.Lanczos3Jinc -> ResizeFunction.Lanczos3Jinc
+        is ImageScaleMode.Lanczos4Jinc -> ResizeFunction.Lanczos4Jinc
+        is ImageScaleMode.EwaHanning -> ResizeFunction.EwaHanning
+        is ImageScaleMode.EwaRobidoux -> ResizeFunction.EwaRobidoux
+        is ImageScaleMode.EwaBlackman -> ResizeFunction.EwaBlackman
+        is ImageScaleMode.EwaQuadric -> ResizeFunction.EwaQuadric
+        is ImageScaleMode.EwaRobidouxSharp -> ResizeFunction.EwaRobidouxSharp
+        is ImageScaleMode.EwaLanczos3Jinc -> ResizeFunction.EwaLanczos3Jinc
+        is ImageScaleMode.Ginseng -> ResizeFunction.Ginseng
+        is ImageScaleMode.EwaGinseng -> ResizeFunction.EwaGinseng
+        is ImageScaleMode.EwaLanczosSharp -> ResizeFunction.EwaLanczosSharp
+        is ImageScaleMode.EwaLanczos4Sharpest -> ResizeFunction.EwaLanczos4Sharpest
+        is ImageScaleMode.EwaLanczosSoft -> ResizeFunction.EwaLanczosSoft
+        is ImageScaleMode.HaasnSoft -> ResizeFunction.HaasnSoft
+        is ImageScaleMode.Lagrange2 -> ResizeFunction.Lagrange2
+        is ImageScaleMode.Lagrange3 -> ResizeFunction.Lagrange3
+        is ImageScaleMode.Lanczos6 -> ResizeFunction.Lanczos6
+        is ImageScaleMode.Lanczos6Jinc -> ResizeFunction.Lanczos6Jinc
+        is ImageScaleMode.Area -> ResizeFunction.Area
+        ImageScaleMode.MagicKernel,
+        ImageScaleMode.MagicKernelSharp2013,
+        ImageScaleMode.MagicKernelSharp2021 -> error("Magic kernels are handled by Trickle")
+    }
+
+    private fun ScaleColorSpace.toColorSpace(): AireScaleColorSpace = when (this) {
+        ScaleColorSpace.LAB -> AireScaleColorSpace.LAB
+        ScaleColorSpace.Linear -> AireScaleColorSpace.LINEAR
+        ScaleColorSpace.SRGB -> AireScaleColorSpace.SRGB
+        ScaleColorSpace.LUV -> AireScaleColorSpace.LUV
+        ScaleColorSpace.Sigmoidal -> AireScaleColorSpace.SIGMOIDAL
+        ScaleColorSpace.XYZ -> AireScaleColorSpace.XYZ
+        ScaleColorSpace.F32Gamma22 -> AireScaleColorSpace.LINEAR_F32_GAMMA_2_2
+        ScaleColorSpace.F32Gamma28 -> AireScaleColorSpace.LINEAR_F32_GAMMA_2_8
+        ScaleColorSpace.F32Rec709 -> AireScaleColorSpace.LINEAR_F32_REC709
+        ScaleColorSpace.F32sRGB -> AireScaleColorSpace.LINEAR_F32_SRGB
+        ScaleColorSpace.LCH -> AireScaleColorSpace.LCH
+        ScaleColorSpace.OklabGamma22 -> AireScaleColorSpace.OKLAB_GAMMA_2_2
+        ScaleColorSpace.OklabGamma28 -> AireScaleColorSpace.OKLAB_GAMMA_2_8
+        ScaleColorSpace.OklabRec709 -> AireScaleColorSpace.OKLAB_REC709
+        ScaleColorSpace.OklabSRGB -> AireScaleColorSpace.OKLAB_SRGB
+        ScaleColorSpace.JzazbzGamma22 -> AireScaleColorSpace.JZAZBZ_GAMMA_2_2
+        ScaleColorSpace.JzazbzGamma28 -> AireScaleColorSpace.JZAZBZ_GAMMA_2_8
+        ScaleColorSpace.JzazbzRec709 -> AireScaleColorSpace.JZAZBZ_REC709
+        ScaleColorSpace.JzazbzSRGB -> AireScaleColorSpace.JZAZBZ_SRGB
+    }
+
+    private suspend fun flexibleResize(
+        image: Bitmap,
+        width: Int,
+        height: Int,
+        resizeAnchor: ResizeAnchor,
+        imageScaleMode: ImageScaleMode
+    ): Bitmap = withContext(defaultDispatcher) {
+        val scaleByWidth = when (resizeAnchor) {
+            ResizeAnchor.Max -> width >= height
+            ResizeAnchor.Min -> width < height
+            ResizeAnchor.Width -> true
+            ResizeAnchor.Height -> false
+            ResizeAnchor.ShortSide -> image.width <= image.height
+            ResizeAnchor.LongSide -> image.width >= image.height
+            ResizeAnchor.Default -> image.width > image.height
+        }
+        val target = when {
+            resizeAnchor == ResizeAnchor.Default -> max(width, height)
+            scaleByWidth -> width
+            else -> height
+        }
+        val otherSide = if (scaleByWidth) {
+            target.toLong() * image.height / image.width
+        } else {
+            target.toLong() * image.width / image.height
+        }.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+
+        createScaledBitmap(
+            image = image,
+            width = if (scaleByWidth) target else otherSide,
+            height = if (scaleByWidth) otherSide else target,
+            imageScaleMode = imageScaleMode
+        )
+    }
+
+}
